@@ -1,6 +1,13 @@
 
 """Exported PPO policy: numpy forward pass of the SB3 MlpPolicy
 (shared weights, one-hot robot index).
+
+In this initial implementation, a trained PPO policy is combined with rule-based defensive and attacking strategies. 
+When possession is detected in the opposing team, both robots are directed toward the ball carrier using position-based movement decisions. 
+For attacking, Robot 0 is programmed to advance toward the opponent’s goal while avoiding nearby defenders whenever possible. 
+Once the shooting region is reached, the robot is aligned with the goal and an eastward kick is executed without evaluating potential interceptions. 
+When none of these predefined conditions are satisfied, actions are selected by the original PPO neural network.
+
 """
 import os
 import numpy as np
