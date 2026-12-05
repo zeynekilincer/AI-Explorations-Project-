@@ -1,23 +1,30 @@
+"""Hybrid team: roles + kick planner + exported PPO fallback (numpy forward pass of the SB3 MlpPolicy,
+shared weights, one-hot robot index).
 
-"""Exported PPO policy: numpy forward pass of the SB3 MlpPolicy
-(shared weights, one-hot robot index).
+New: a fine kick planner (16 directions x 3 speeds, the capability in the brief's "own Adapter" figure).
+It needs a tier that can express an angle and a speed, so the team plays on Tier 2 (Box): set TIER = "box" in
+__init__.py.  All Tier 1 decisions (roles, carry, the 9-way PPO) are converted to Box vectors by to_box().
 """
 import os
+import math
 import numpy as np
 from grid2v2.agents import Agent
 from grid2v2.features import flatten
-
-import math
-from grid2v2.physics import simulate
+from grid2v2.physics import simulate, predict
 
 # Tier 1 kick actions -> angle. ASSUMES N = +y (the existing code treats dy > 0 as NORTH).
-# Check this against the action table in grid2v2/actions.py.
+# Check this against DiscreteKick in grid2v2/actions.py.
 KICKS = {5: math.pi / 2, 6: 0.0, 7: -math.pi / 2, 8: math.pi}
 KICK_SPEED = 3.0
 
 USE_ROLES = True      # False -> no roles, planner only + PPO
-USE_PLANNER = True    # False -> no kick planner
+USE_PLANNER = True    # False -> no kick planner at all
 ADVANCE_X = 17        # dribble this far before shooting (crease starts at x=19)
+
+OUTPUT_BOX = True     # True: act() returns Box(4) vectors (needs TIER = "box"); False: Tier 1 ints (TIER = "discrete")
+USE_FINE_KICKS = True # True: plan over N_ANGLES x FINE_SPEEDS kicks (only has an effect when OUTPUT_BOX)
+N_ANGLES = 16         # kick directions, evenly spaced
+FINE_SPEEDS = (1.5, 2.25, 3.0)   # cells/step; Box speed = 1 + 2*|k| in [1.4, 3], so these are |k| = 0.25, 0.625, 1.0
 
 
 def _go(x, y, tx, ty):
@@ -28,6 +35,30 @@ def _go(x, y, tx, ty):
     if abs(dx) >= abs(dy):
         return 2 if dx > 0 else 4
     return 1 if dy > 0 else 3
+
+
+# ---- Tier 1 / Box conversion (Box(4) = (mx, my, kx, ky), see the README) ----
+_MOVES = {0: (0.0, 0.0), 1: (0.0, 1.0), 2: (1.0, 0.0), 3: (0.0, -1.0), 4: (-1.0, 0.0)}   # N = +y assumed
+_KICK_DIRS = {5: (0.0, 1.0), 6: (1.0, 0.0), 7: (0.0, -1.0), 8: (-1.0, 0.0)}               # all at speed 3 (|k| = 1)
+
+
+def kick_vector(angle, speed):
+    """Box action that kicks at `angle` (radians, physics frame) and `speed`: |k| = (speed - 1) / 2, must be > 0.2."""
+    m = min(1.0, max(0.0, (speed - 1.0) / 2.0))
+    return np.array([0.0, 0.0, m * math.cos(angle), m * math.sin(angle)], dtype=np.float32)
+
+
+def to_box(action):
+    """Convert a Tier 1 action (int 0-8) to a Box(4) vector. Arrays (a Box policy's output) pass through."""
+    if not isinstance(action, (int, np.integer)):
+        return action
+    a = int(action)
+    if a in _MOVES:
+        mx, my = _MOVES[a]
+        return np.array([mx, my, 0.0, 0.0], dtype=np.float32)
+    kx, ky = _KICK_DIRS[a]
+    return np.array([0.0, 0.0, kx, ky], dtype=np.float32)
+
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -49,9 +80,9 @@ class PolicyAgent(Agent):
             np.eye(2, dtype=np.float32)[self.index]
         ])
 
-    def plan_kick(self, obs, threshold=5.0):
-        """Try the 4 kicks with physics.simulate, score the outcomes, return the best action or None."""
-        x, y = int(obs["self"][0]), int(obs["self"][1])
+    # ---- kick planning ----
+    def _occupied(self, obs, x, y):
+        """Cells that stop a kick from (x, y): opponents, and a teammate who is not adjacent to the kicker."""
         occupied = {}
         mate = obs["mate"]
         if mate[0] >= 0:
@@ -62,21 +93,45 @@ class PolicyAgent(Agent):
         for o in obs["opponents"]:
             if o[0] >= 0:
                 occupied[(int(o[0]), int(o[1]))] = "opp"
+        return occupied
 
+    @staticmethod
+    def _score(event, ball, steps, x):
+        """Value of a simulated kick (robots assumed to stand still)."""
+        if event is None:                          # ball comes to rest, loose
+            return (ball.x - x) - 8.0
+        if event[0] == "goal":                     # in my frame I attack the right goal
+            return 100.0 - 5.0 * steps if event[1] == "right" else -100.0
+        if event[1] == "mate":                     # completed pass: sideways = 4 (< threshold), forward 1+ cell = 6+
+            return 4.0 + 2.0 * (ball.x - x)
+        return -50.0                               # intercepted by an opponent
+
+    def plan_kick(self, obs, threshold=5.0):
+        """Tier 1: try the 4 kicks with physics.simulate, return the best action number or None."""
+        x, y = int(obs["self"][0]), int(obs["self"][1])
+        occupied = self._occupied(obs, x, y)
         best_a, best_s = None, threshold
         for a, ang in KICKS.items():
             event, ball, steps, _ = simulate(self.rink, x, y, ang, KICK_SPEED, occupied)
-            if event is None:                      # ball comes to rest, loose
-                s = (ball.x - x) - 8.0
-            elif event[0] == "goal":               # in my frame I attack the right goal
-                s = 100.0 - 5.0 * steps if event[1] == "right" else -100.0
-            elif event[1] == "mate":
-                s = 4.0 + 2.0 * (ball.x - x)      # sideways = 4 (< threshold), forward 1+ cell = 6+
-            else:                                  # intercepted by an opponent
-                s = -50.0
+            s = self._score(event, ball, steps, x)
             if s > best_s:
                 best_a, best_s = a, s
         return best_a
+
+    def plan_fine_kick(self, obs, threshold=5.0):
+        """Try N_ANGLES x len(FINE_SPEEDS) kicks, return the best (angle, speed) or None.
+        Includes angled shots, bank shots (simulate bounces off walls) and soft passes that stop at a teammate."""
+        x, y = int(obs["self"][0]), int(obs["self"][1])
+        occupied = self._occupied(obs, x, y)
+        best, best_s = None, threshold
+        for i in range(N_ANGLES):
+            ang = 2.0 * math.pi * i / N_ANGLES
+            for sp in FINE_SPEEDS:
+                event, ball, steps, _ = simulate(self.rink, x, y, ang, sp, occupied)
+                s = self._score(event, ball, steps, x)
+                if s > best_s:
+                    best, best_s = (ang, sp), s
+        return best
 
     def ball_target(self, obs):
         """Cell where the ball will come to rest (or be taken), or its current cell if still."""
@@ -139,7 +194,8 @@ class PolicyAgent(Agent):
             return 6                                        # kick east
         return 1 if r > y else 3
 
-    def act(self, obs):
+    def act_t1(self, obs):
+        """The hybrid policy in Tier 1 action numbers (roles, planner, carry, PPO fallback)."""
         if not self.discrete:
             return self.ppo(obs)
         has_ball = obs["self"][2] > 0.5
@@ -179,3 +235,14 @@ class PolicyAgent(Agent):
 
         gy = min(max(int(round(float(obs["ball"][1]))), 4), 6)
         return _go(x, y, 1, gy)                             # guard: sit in front of my goal
+
+    def act(self, obs):
+        if not OUTPUT_BOX:
+            return self.act_t1(obs)
+        has_ball = obs["self"][2] > 0.5
+        stunned = obs["self"][3] > 0
+        if USE_FINE_KICKS and USE_PLANNER and has_ball and not stunned:
+            k = self.plan_fine_kick(obs)
+            if k is not None:
+                return kick_vector(*k)
+        return to_box(self.act_t1(obs))
