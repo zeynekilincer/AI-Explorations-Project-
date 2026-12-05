@@ -10,6 +10,12 @@ v2 changes (from reading a logged match against scripted_box, 7-5):
   * SHADOW: the chaser goes to the goal-side cell next to the carrier instead of lunging at him every step, and
     tackles only when adjacent and the carrier is in our half (x <= TACKLE_X). A failed tackle stuns the tackler.
   * Fine kicks (16 directions x 3 speeds) as before; needs TIER = "box" in __init__.py.
+
+v3 change:
+  * BREAKAWAY: if the carrier has no outfield defender level with or ahead of him, and every defender behind him is
+    too far to catch him before he can shoot, he stops passing and dribbling sideways: he runs straight at the goal,
+    shoots from BREAK_SHOOT_X (the first column a speed-3 kick reaches the goal from), and only takes a kick that
+    scores (BREAK_MIN).
 """
 import os
 import math
@@ -27,7 +33,13 @@ USE_ROLES = True      # False -> no roles, planner only + PPO
 USE_PLANNER = True    # False -> no kick planner at all
 USE_KEEPER = True     # False -> old guard: sit at x=1 on the ball's row
 USE_SHADOW = True     # False -> old chaser: run at the carrier every step
+USE_BREAKAWAY = True  # False -> no breakaway mode
 ADVANCE_X = 17        # dribble this far before shooting (crease starts at x=19)
+
+BREAK_SHOOT_X = 15    # first column a speed-3 kick reaches the goal from (range 6 vs 5.5 cells to the wall)
+BREAK_MARGIN = 1      # a defender behind must be at least (cells I still dribble + this) away: he gains ~0.5 cell/step
+BREAK_MIN = 40.0      # on a breakaway take only kicks that score (a goal is worth 100 - 5 per step)
+KEEPER_X = 18         # an opponent at or beyond this column is treated as the keeper, not a defender
 
 KEEPER_WATCH_X = 9    # react to an opponent carrier at or below this column
 KEEPER_XS = (1, 2)    # columns the keeper may stand on
@@ -259,6 +271,27 @@ class PolicyAgent(Agent):
             return _step(x, y, cx, cy, set())
         return _step(x, y, cx - 1, cy, {(cx, cy)})
 
+    def is_breakaway(self, obs):
+        """True if the carrier can run at the goal unchallenged: no outfield opponent level with or ahead of me, and
+        every one behind me is farther away than the cells I still have to dribble (a carrier moves 0.5 cell/step on
+        average, a chaser about 1, so a defender d cells behind catches me after about 2d steps)."""
+        x, y = int(obs["self"][0]), int(obs["self"][1])
+        opps = [(int(o[0]), int(o[1])) for o in obs["opponents"] if o[0] >= 0]
+        keeper = None
+        if opps:
+            k = max(opps, key=lambda p: p[0])
+            if k[0] >= KEEPER_X:
+                keeper = k
+        n = max(0, BREAK_SHOOT_X - x)                       # cells still to dribble before I can shoot
+        for ox, oy in opps:
+            if (ox, oy) == keeper:
+                continue
+            if ox >= x:                                     # level with or ahead of me: he can tackle or block
+                return False
+            if (x - ox) + abs(oy - y) < n + BREAK_MARGIN:   # behind me but close enough to catch me
+                return False
+        return True
+
     def ball_target(self, obs):
         """Cell where the ball will come to rest (or be taken), or its current cell if still."""
         bx, by, vx, vy = (float(v) for v in obs["ball"])
@@ -298,18 +331,23 @@ class PolicyAgent(Agent):
                 rows.append(r)
         return rows
 
-    def carry(self, obs, x, y):
-        """Ball carrier with no good kick: dribble forward, then line up a clear shot row."""
+    def carry(self, obs, x, y, brk=False):
+        """Ball carrier with no good kick: dribble forward, then line up a clear shot row.
+        On a breakaway (brk) stop dribbling at BREAK_SHOOT_X, but keep advancing while no row is clear."""
         opps = [(int(o[0]), int(o[1])) for o in obs["opponents"] if o[0] >= 0]
         mate = obs["mate"]
         occupied = set(opps)
         if mate[0] >= 0:
             occupied.add((int(mate[0]), int(mate[1])))
-        if x < ADVANCE_X:
+        stop_x = BREAK_SHOOT_X if brk else ADVANCE_X
+        if x < stop_x:
             if (x + 1, y) in occupied:                      # blocked: sidestep toward the centre row
                 return 1 if y < 5 else 3
             return 2
         rows = self.clear_shot_rows(obs, x)
+        if brk and not rows and x < ADVANCE_X:              # no clear row yet: get closer, the keeper has less time
+            if (x + 1, y) not in occupied:
+                return 2
         if rows:
             r = min(rows, key=lambda r: abs(r - y))
         else:                                               # all rows covered: go to the least covered one
@@ -337,11 +375,12 @@ class PolicyAgent(Agent):
         x, y = int(obs["self"][0]), int(obs["self"][1])
 
         if has_ball:
+            brk = USE_BREAKAWAY and self.is_breakaway(obs)
             if USE_PLANNER:
-                a = self.plan_kick(obs)
+                a = self.plan_kick(obs, threshold=BREAK_MIN if brk else 5.0)
                 if a is not None:
                     return a
-            return self.carry(obs, x, y)
+            return self.carry(obs, x, y, brk)
 
         mate = obs["mate"]
         carriers = [o for o in obs["opponents"] if o[2] > 0.5]
@@ -369,7 +408,8 @@ class PolicyAgent(Agent):
         has_ball = obs["self"][2] > 0.5
         stunned = obs["self"][3] > 0
         if USE_FINE_KICKS and USE_PLANNER and has_ball and not stunned:
-            k = self.plan_fine_kick(obs)
+            brk = USE_BREAKAWAY and self.is_breakaway(obs)
+            k = self.plan_fine_kick(obs, threshold=BREAK_MIN if brk else 5.0)
             if k is not None:
                 return kick_vector(*k)
         return to_box(self.act_t1(obs))
