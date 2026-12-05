@@ -1,9 +1,15 @@
 """Hybrid team: roles + kick planner + exported PPO fallback (numpy forward pass of the SB3 MlpPolicy,
 shared weights, one-hot robot index).
 
-New: a fine kick planner (16 directions x 3 speeds, the capability in the brief's "own Adapter" figure).
-It needs a tier that can express an angle and a speed, so the team plays on Tier 2 (Box): set TIER = "box" in
-__init__.py.  All Tier 1 decisions (roles, carry, the 9-way PPO) are converted to Box vectors by to_box().
+v2 changes (from reading a logged match against scripted_box, 7-5):
+  * KEEPER: when an opponent carries the ball in our half, simulate every kick he could make (N_ANGLES x FINE_SPEEDS),
+    keep the ones that score, and stand on the cell (x in KEEPER_XS, a goal row) that blocks the most of them.
+    The ball flies before the robots move, so the keeper has to be there BEFORE the kick.
+    A ball already flying at our goal is handled with physics.predict.
+  * The guard moves vertically first (get onto the row, then along it), instead of along the longer axis.
+  * SHADOW: the chaser goes to the goal-side cell next to the carrier instead of lunging at him every step, and
+    tackles only when adjacent and the carrier is in our half (x <= TACKLE_X). A failed tackle stuns the tackler.
+  * Fine kicks (16 directions x 3 speeds) as before; needs TIER = "box" in __init__.py.
 """
 import os
 import math
@@ -19,7 +25,13 @@ KICK_SPEED = 3.0
 
 USE_ROLES = True      # False -> no roles, planner only + PPO
 USE_PLANNER = True    # False -> no kick planner at all
+USE_KEEPER = True     # False -> old guard: sit at x=1 on the ball's row
+USE_SHADOW = True     # False -> old chaser: run at the carrier every step
 ADVANCE_X = 17        # dribble this far before shooting (crease starts at x=19)
+
+KEEPER_WATCH_X = 9    # react to an opponent carrier at or below this column
+KEEPER_XS = (1, 2)    # columns the keeper may stand on
+TACKLE_X = 9          # tackle an adjacent carrier only at or below this column; otherwise hold the lane
 
 OUTPUT_BOX = True     # True: act() returns Box(4) vectors (needs TIER = "box"); False: Tier 1 ints (TIER = "discrete")
 USE_FINE_KICKS = True # True: plan over N_ANGLES x FINE_SPEEDS kicks (only has an effect when OUTPUT_BOX)
@@ -28,13 +40,38 @@ FINE_SPEEDS = (1.5, 2.25, 3.0)   # cells/step; Box speed = 1 + 2*|k| in [1.4, 3]
 
 
 def _go(x, y, tx, ty):
-    """One move toward (tx, ty). ASSUMES 1=N(+y) 2=E 3=S 4=W; verify in actions.py."""
+    """One move toward (tx, ty), along the longer axis. ASSUMES 1=N(+y) 2=E 3=S 4=W; verify in actions.py."""
     dx, dy = tx - x, ty - y
     if dx == 0 and dy == 0:
         return 0
     if abs(dx) >= abs(dy):
         return 2 if dx > 0 else 4
     return 1 if dy > 0 else 3
+
+
+def _go_vfirst(x, y, tx, ty):
+    """One move toward (tx, ty), vertically first: get onto the right row, then walk along it."""
+    if y != ty:
+        return 1 if ty > y else 3
+    if x != tx:
+        return 2 if tx > x else 4
+    return 0
+
+
+_STEP = {1: (0, 1), 2: (1, 0), 3: (0, -1), 4: (-1, 0)}
+
+
+def _step(x, y, tx, ty, avoid):
+    """Like _go, but never walks into a cell in `avoid` (walking into the ball carrier would be a tackle)."""
+    a = _go(x, y, tx, ty)
+    if a == 0:
+        return 0
+    d = _STEP[a]
+    if (x + d[0], y + d[1]) in avoid:
+        if ty != y:
+            return 1 if ty > y else 3
+        return 1 if y < 5 else 3                            # same row as the blocker: sidestep toward the centre
+    return a
 
 
 # ---- Tier 1 / Box conversion (Box(4) = (mx, my, kx, ky), see the README) ----
@@ -132,6 +169,95 @@ class PolicyAgent(Agent):
                 if s > best_s:
                     best, best_s = (ang, sp), s
         return best
+
+    # ---- keeper ----
+    def keeper_cell(self, obs, carrier):
+        """Cell the keeper should stand on against the opponent `carrier`, or None if he has no scoring kick.
+        Takes every kick he could make, keeps the ones that score if nobody blocks, and picks the candidate cell
+        (x in KEEPER_XS, any goal row) that takes the most of them (faster kicks count more: they are harder to stop)."""
+        cx, cy = int(carrier[0]), int(carrier[1])
+        me = (int(obs["self"][0]), int(obs["self"][1]))
+        others = {}                                          # robots that block regardless of what I do
+        for o in obs["opponents"]:
+            if o[0] >= 0 and (int(o[0]), int(o[1])) != (cx, cy):
+                others[(int(o[0]), int(o[1]))] = "opp"
+        m = obs["mate"]
+        if m[0] >= 0:
+            others[(int(m[0]), int(m[1]))] = "mate"
+        threats = []                                         # (angle, speed) of kicks that score on my goal
+        for i in range(N_ANGLES):
+            ang = 2.0 * math.pi * i / N_ANGLES
+            for sp in FINE_SPEEDS:
+                ev, _, _, _ = simulate(self.rink, cx, cy, ang, sp, others)
+                if ev is not None and ev[0] == "goal" and ev[1] == "left":
+                    threats.append((ang, sp))
+        if not threats:
+            return None
+        best, best_key = None, None
+        for gx in KEEPER_XS:
+            for gy in self.rink.goal_rows:
+                cell = (gx, gy)
+                if cell in others or cell == (cx, cy):
+                    continue
+                occ = dict(others)
+                occ[cell] = "me"
+                blocked = 0.0
+                for ang, sp in threats:
+                    ev, _, _, _ = simulate(self.rink, cx, cy, ang, sp, occ)
+                    if ev is not None and ev[0] == "taken" and ev[1] == "me":
+                        blocked += sp
+                key = (blocked, -(abs(cell[0] - me[0]) + abs(cell[1] - me[1])))   # most blocked, then nearest to me
+                if best_key is None or key > best_key:
+                    best, best_key = cell, key
+        return best
+
+    def incoming_cell(self, obs):
+        """If a loose ball is flying into my goal, a cell on its path near the goal; else None."""
+        bx, by, vx, vy = (float(v) for v in obs["ball"])
+        if vx >= -0.5:
+            return None
+        try:
+            occ = {}
+            for o in obs["opponents"]:
+                if o[0] >= 0:
+                    occ[(int(o[0]), int(o[1]))] = "opp"
+            ev, _, _, pts = predict(self.rink, bx, by, vx, vy, occ)
+        except Exception:
+            return None
+        if ev is None or ev[0] != "goal" or ev[1] != "left":
+            return None
+        near = [p for p in pts if p[0] <= 2.0]
+        px, py = near[0] if near else pts[-1]
+        return (max(0, int(round(px))), min(max(int(round(py)), 0), self.rink.height - 1))
+
+    def guard_move(self, obs, x, y, carriers):
+        """Non-chaser: keep the goal. Default is x=1 on the ball's row (clamped to the goal rows)."""
+        if USE_KEEPER:
+            cell = None
+            if carriers:
+                c = carriers[0]
+                if int(c[0]) <= KEEPER_WATCH_X:
+                    cell = self.keeper_cell(obs, c)
+            else:
+                cell = self.incoming_cell(obs)
+            if cell is not None:
+                return _go_vfirst(x, y, cell[0], cell[1])
+            gy = min(max(int(round(float(obs["ball"][1]))), 4), 6)
+            return _go_vfirst(x, y, 1, gy)
+        gy = min(max(int(round(float(obs["ball"][1]))), 4), 6)
+        return _go(x, y, 1, gy)
+
+    def shadow(self, x, y, c):
+        """Chaser against a carrier at c: take the goal-side cell next to him; tackle only when adjacent and he is
+        in our half, otherwise hold the lane (a kick at me is taken by me)."""
+        cx, cy = c
+        if abs(cx - x) + abs(cy - y) == 1:
+            if cx <= TACKLE_X:
+                return _go(x, y, cx, cy)                    # step into him: tackle
+            return 0
+        if cx - 1 < 0:
+            return _step(x, y, cx, cy, set())
+        return _step(x, y, cx - 1, cy, {(cx, cy)})
 
     def ball_target(self, obs):
         """Cell where the ball will come to rest (or be taken), or its current cell if still."""
@@ -231,10 +357,11 @@ class PolicyAgent(Agent):
         my_d = abs(tx - x) + abs(ty - y)
         mate_d = (abs(tx - int(mate[0])) + abs(ty - int(mate[1]))) if mate[0] >= 0 else 99
         if my_d < mate_d or (my_d == mate_d and self.index == 0):
-            return _go(x, y, tx, ty)                        # chaser: tackle or pick up
+            if carriers and USE_SHADOW:
+                return self.shadow(x, y, (tx, ty))          # chaser: shadow goal-side, tackle when adjacent
+            return _go(x, y, tx, ty)                        # chaser: pick up a loose ball
 
-        gy = min(max(int(round(float(obs["ball"][1]))), 4), 6)
-        return _go(x, y, 1, gy)                             # guard: sit in front of my goal
+        return self.guard_move(obs, x, y, carriers)         # guard: keep the goal
 
     def act(self, obs):
         if not OUTPUT_BOX:
