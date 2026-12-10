@@ -1,6 +1,6 @@
 # Dribble Wizards: AI Explorations ROBO-SOCCER project
 
-Zeynep Kilincer and Faith Hamilton
+Faith Hamilton and Zeynep Kilincer
 
 ## Layout
 - `teams/<team_name>/`: final team folder (same one uploaded to the tournament dropbox)
