@@ -30,5 +30,16 @@ Stable-Baselines3, SuperSuit, PettingZoo, PyTorch, NumPy.
 
 ### AI assistance
 Tool: Claude (Anthropic), used in 
+- "can you add mcts to agents.py"
+- "W1 D8 L41 can you make some more improvements to the agent"
+- "will retraining the agent help at all?"
+- "can you make a file to train ppo first, random, then do self play"
+- "can you add this functionality: 16 different pass angles with 3 pass speeds between 1 and 3"
+- "<json file of game data> and <mp4 of game play> do you see anything that can improve performance?"
+- "what is a good team name" -> "those are lame, add more whismy"
+- "please make a graphic showing the kick functionality"
+
 Tool: Chatgpt (OpenAI), used in
+
+
 We reviewed and can explain all AI-assisted code.
