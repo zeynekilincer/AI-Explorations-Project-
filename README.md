@@ -41,5 +41,12 @@ Tool: Claude (Anthropic), used in
 
 Tool: Chatgpt (OpenAI), used in
 
+- Planning the initial PPO implementation for the soccer project.
+- Discussing the implementation and its relationship to the course materials.
+- Debugging the ConcatVecEnv seed error encountered during initial PPO training.
+- Discussing whether additional PPO training and stronger opponents could improve performance.
+- Developing and reviewing curriculum training with Random and Scripted opponents.
+- Discussing multi-stage PPO training, opponent selection, reward shaping, and self-play.
+- Reviewing PPO training configurations, and possible improvements.
 
 We reviewed and can explain all AI-assisted code.
